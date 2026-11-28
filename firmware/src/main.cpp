@@ -21,6 +21,7 @@
 #include "autorizacao_chute_testes.h"
 #include "kicker_sim_testes.h"
 #include "preditor_chegada_testes.h"
+#include "escuta_radio.h"
 #include "tof050c.h"
 
 // Modo SIMULAÇÃO (Etapa 3): habilitado SOMENTE pelo ambiente
@@ -275,6 +276,18 @@ void iniciar_carregamento_ate(float alvo, bool pre_carga)
     }
     if (fault_ativo()) { printf("Carga não iniciada: FAULT# está ativo.\n"); return; }
     if (!adc_ok) { printf("Carga não iniciada: falha na leitura do ADC.\n"); return; }
+    // Nunca liga o LT3751 já no alvo ou acima dele: cada ligada dura alguns ms antes
+    // de controlar_carregamento() cortar, e esse pulso soma energia no capacitor.
+    // Pedidos repetidos (ex.: auto-kick a cada 100 ms pelo rádio) "bombeavam" a
+    // tensão de 50 V até passar de 200 V (medido: 217 V).
+    if (valor_atual >= TENSAO_MAXIMA_SEGURANCA) {
+        printf("Carga não iniciada: %.1f V >= limite de segurança (%.0f V).\n", valor_atual, TENSAO_MAXIMA_SEGURANCA);
+        return;
+    }
+    if (valor_atual >= alvo) {
+        printf("Carga não iniciada: %.1f V já >= alvo (%.1f V).\n", valor_atual, alvo);
+        return;
+    }
     gpio_set_level(PIN_CARREGAMENTO, 0);
     gpio_set_level(PIN_CHUTE, 0);
     esperar_ms(5);
@@ -369,6 +382,25 @@ void pedir_chute(autorizacao::Origem origem)
     printf("[CHUTE] Pedido (%s)%s: exige bola presente em ate 200 ms\n", autorizacao::nome_origem(origem),
            substituiu ? ", substituiu o pendente" : "");
     processar_autorizacao_chute();  // avalia na hora: com a bola já presente, chuta sem esperar o loop
+}
+
+// Auto-kick ("NN%" pela Serial, I2C 05 PP): carrega até o alvo e então pede o chute.
+// Se a tensão JÁ está no alvo (caso comum com pedidos repetidos pelo rádio), pede o
+// chute direto, SEM ligar o carregador: cada ligada somaria energia ao capacitor.
+void armar_auto_chute(float alvo_v)
+{
+    tensao_auto_chute = alvo_v;
+    atualizar_leitura();
+    if (valor_atual >= alvo_v) {
+        auto_chute_ativo = false;
+        if (valor_atual > alvo_v + 15.0f)
+            printf("[CHUTE] AVISO: auto-kick para %.0f V, mas o capacitor esta em %.1f V (chute mais forte)\n", alvo_v,
+                   valor_atual);
+        pedir_chute(autorizacao::Origem::AutoKick);
+        return;
+    }
+    auto_chute_ativo = true;
+    iniciar_carregamento();
 }
 
 void cancelar_pedido_chute(const char *motivo)
@@ -565,11 +597,9 @@ void processar_comando(char *comando)
         char *fim;
         const float percentual = strtof(comando, &fim);
         if (fim != comando && !*fim && percentual > 0.0f && percentual <= 100.0f) {
-            tensao_auto_chute = percentual / 100.0f * SETPOINT_MAXIMO;
-            auto_chute_ativo = true;
-            printf(">>> Disparo automático engatilhado para %.1f%% (%.1f V) <<<\n",
-                   percentual, tensao_auto_chute);
-            iniciar_carregamento();
+            printf(">>> Disparo automático engatilhado para %.1f%% (%.1f V) <<<\n", percentual,
+                   percentual / 100.0f * SETPOINT_MAXIMO);
+            armar_auto_chute(percentual / 100.0f * SETPOINT_MAXIMO);
         } else printf("Porcentagem inválida. Envie de 1%% a 100%%.\n");
         return;
     }
@@ -633,6 +663,7 @@ void processar_comando(char *comando)
     if (!strcasecmp(comando, "status") || !strcasecmp(comando, "s")) { mostrar_status(); return; }
     if (!strncasecmp(comando, "tof", 3)) { tof050c::processar_comando(comando + 3); return; }
     if (!strncasecmp(comando, "pred", 4)) { processar_comando_predicao(comando + 4); return; }
+    if (!strncasecmp(comando, "radio", 5)) { escuta::processar_comando(comando + 5); return; }
     char *fim;
     const float novo = strtof(comando, &fim);
     if (fim != comando && !*fim) {
@@ -914,10 +945,9 @@ void processar_fila_remota()
                 }
                 break;
             case TipoComando::Percentual:
-                tensao_auto_chute = comando.valor / 100.0f * SETPOINT_MAXIMO;
-                auto_chute_ativo = true;
-                printf("Disparo remoto armado para %.0f%% (%.1f V)\n", comando.valor, tensao_auto_chute);
-                iniciar_carregamento();
+                printf("Disparo remoto armado para %.0f%% (%.1f V)\n", comando.valor,
+                       comando.valor / 100.0f * SETPOINT_MAXIMO);
+                armar_auto_chute(comando.valor / 100.0f * SETPOINT_MAXIMO);
                 break;
         }
     }
@@ -955,6 +985,7 @@ extern "C" void app_main()
     iniciar_i2c();
     tof050c::iniciar();  // Leitura do sensor, detector de presença e preditor de chegada.
     tof050c::configurar_chegada(config_chegada);
+    escuta::iniciar();  // diagnóstico: escuta passiva da linha ELRS -> STM32 (GPIO21)
     mostrar_predicao();
 #if KICKER_SIMULACAO
     kicker_sim_fw::iniciar();
